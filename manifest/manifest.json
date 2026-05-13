@@ -1,0 +1,54 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.16/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.16",
+  "version": "1.0.0",
+  "id": "YOUR_APP_ID_GUID_HERE",
+  "developer": {
+    "name": "Akshay Shetty",
+    "websiteUrl": "",
+    "privacyUrl": "",
+    "termsOfUseUrl": ""
+  },
+  "name": {
+    "short": "Scrum Bot",
+    "full": "AI Scrum Master Bot"
+  },
+  "description": {
+    "short": "Manage Jira tasks through natural language chat",
+    "full": "An AI-powered Scrum Master that converts your Teams messages into Jira actions. Create tasks, move tickets, add comments, and query your sprint — all through natural conversation."
+  },
+  "icons": {
+    "outline": "outline.png",
+    "color": "color.png"
+  },
+  "accentColor": "#4A90D9",
+  "bots": [
+    {
+      "botId": "YOUR_MICROSOFT_APP_ID_HERE",
+      "scopes": ["personal", "team", "groupChat"],
+      "supportsFiles": false,
+      "isNotificationOnly": false,
+      "commandLists": [
+        {
+          "scopes": ["personal", "team", "groupChat"],
+          "commands": [
+            {
+              "title": "create",
+              "description": "Create a new Jira task"
+            },
+            {
+              "title": "status",
+              "description": "Move a ticket to a new status"
+            },
+            {
+              "title": "sprint",
+              "description": "View current sprint tasks"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "permissions": ["identity", "messageTeamMembers"],
+  "validDomains": []
+}
