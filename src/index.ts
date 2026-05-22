@@ -31,6 +31,14 @@ import {
 } from "botbuilder";
 import { config } from "./config";
 import { ScrumBot } from "./tools/teamsBot";
+import { buildGraph, buildExecutionGraph } from "./nodes/graph";
+import {
+  hasPendingAction,
+  consumePendingAction,
+  isConfirmation,
+  isCancellation,
+} from "./nodes/confirm";
+import { whatsappWebhook } from "./tools/whatsappBot";
 
 // =============================================================================
 // Create the Bot Framework Adapter
@@ -67,6 +75,9 @@ const bot = new ScrumBot();
 
 const app = express();
 
+app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
+
 // Health check endpoint
 // WHY: Useful for monitoring, load balancers, and quick "is it running?" checks
 app.get("/health", (_, res) => {
@@ -91,6 +102,9 @@ app.post("/api/messages", async (req, res) => {
   await adapter.process(req, res, (context) => bot.run(context));
 });
 
+// WhatsApp webhook — Twilio sends form-encoded POST requests
+app.post("/api/whatsapp", whatsappWebhook);
+
 // =============================================================================
 // CLI test endpoint (for development without Teams)
 // =============================================================================
@@ -105,14 +119,12 @@ app.post("/api/messages", async (req, res) => {
 // REMOVE THIS IN PRODUCTION.
 // =============================================================================
 
-import { buildGraph } from "./nodes/graph";
-
 const graph = buildGraph();
-
-app.use(express.json()); // parse JSON body for /test endpoint
+const executionGraph = buildExecutionGraph();
 
 app.post("/test", async (req, res) => {
-  const { message } = req.body;
+  const { message, conversation_id } = req.body;
+  const convId = conversation_id || "test-conv";
 
   if (!message) {
     return res.status(400).json({ error: "Missing 'message' field" });
@@ -121,14 +133,42 @@ app.post("/test", async (req, res) => {
   console.log(`🧪 Test message: "${message}"`);
 
   try {
+    // Handle pending confirmations
+    if (hasPendingAction(convId)) {
+      if (isConfirmation(message)) {
+        const pendingState = consumePendingAction(convId)!;
+        pendingState.jira_response = null;
+
+        const result = await executionGraph.invoke(pendingState);
+        return res.json({
+          status: "confirmed_and_executed",
+          classification: result.classification,
+          jira_response: result.jira_response,
+          reply: result.reply_message,
+        });
+      } else if (isCancellation(message)) {
+        consumePendingAction(convId);
+        return res.json({
+          status: "cancelled",
+          reply: "❌ Cancelled.",
+        });
+      } else {
+        consumePendingAction(convId);
+        // Fall through to normal processing
+      }
+    }
+
     const result = await graph.invoke({
       raw_message: message,
       user_id: "test-user",
       user_name: "Test User",
-      conversation_id: "test-conv",
+      conversation_id: convId,
     });
 
+    const isPending = hasPendingAction(convId);
+
     res.json({
+      status: isPending ? "awaiting_confirmation" : "executed",
       classification: result.classification,
       jira_response: result.jira_response,
       reply: result.reply_message,

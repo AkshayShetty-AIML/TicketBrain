@@ -1,15 +1,3 @@
-// =============================================================================
-// nodes/respond.ts — Response Formatter
-// =============================================================================
-// WHY A SEPARATE RESPOND NODE:
-// Decouples Jira logic from message formatting. Tomorrow you might want to
-// add Slack support — you'd only change this node + the webhook, not the
-// action nodes. Also lets you add features like:
-// - Emoji status indicators
-// - Clickable Jira links
-// - Adaptive Cards (Phase 3)
-// =============================================================================
-
 import { GraphState } from "../types";
 
 export async function respondNode(
@@ -29,7 +17,6 @@ export async function respondNode(
     };
   }
 
-  // Format based on action type and success/failure
   let reply: string;
 
   if (!result.success) {
@@ -63,6 +50,18 @@ export async function respondNode(
       default:
         reply = result.message;
     }
+  }
+
+  // Detect multi-intent: classifier may have noted a secondary action in details
+  const details = state.classification?.details || "";
+  const hasSecondary =
+    details.includes("follow-up") ||
+    details.includes("also needs") ||
+    details.includes("and create") ||
+    details.includes("and assign");
+
+  if (hasSecondary && result.success) {
+    reply += `\n\n💡 I noticed you also mentioned: "${details}". Send that as a separate message and I'll handle it.`;
   }
 
   return { reply_message: reply };

@@ -1,41 +1,49 @@
-// =============================================================================
-// tools/jira.ts — Jira API wrapper
-// =============================================================================
-// WHY DIRECT API OVER MCP FOR PHASE 1:
-// MCP adds a protocol layer (JSON-RPC over stdio/HTTP) between your code and
-// the API. That's great for reusability across agents, but in Phase 1 you want
-// to move fast and debug easily. jira.js gives you typed methods, proper error
-// messages, and zero serialization overhead. You can wrap this as MCP in Phase 5.
-//
-// IMPORTANT JIRA CONCEPTS:
-// - Issues have a KEY (e.g. PROJ-123) and an internal ID (e.g. "10042")
-// - Status changes require TRANSITIONS, not direct status writes
-// - Each issue has different available transitions based on current status
-// - Fields like priority and assignee use internal IDs, not display names
-// =============================================================================
-
-import { Version3Client } from "jira.js";
 import { config } from "../config";
 import { JiraActionResult, JiraTransition, Priority } from "../types";
 
-// Initialize the Jira client with Basic Auth (email + API token)
-const jira = new Version3Client({
-  host: config.jira.host,
-  authentication: {
-    basic: {
-      email: config.jira.email,
-      apiToken: config.jira.apiToken,
-    },
-  },
+const getAuthHeader = () =>
+  `Basic ${Buffer.from(`${config.jira.email}:${config.jira.apiToken}`).toString("base64")}`;
+
+const baseHeaders = () => ({
+  Authorization: getAuthHeader(),
+  "Content-Type": "application/json",
+  Accept: "application/json",
 });
 
+function formatJiraError(err: any, action: string): string {
+  const msg = err.message || String(err);
+
+  if (msg.includes("401") || msg.includes("Unauthorized")) {
+    return `Authentication failed. Check your JIRA_EMAIL and JIRA_API_TOKEN in .env`;
+  }
+  if (msg.includes("403") || msg.includes("Forbidden")) {
+    return `Permission denied. Your Jira account may not have access to this project or action.`;
+  }
+  if (msg.includes("404") || msg.includes("not found") || msg.includes("does not exist")) {
+    return `Ticket not found. Double-check the ticket ID.`;
+  }
+  if (msg.includes("400") || msg.includes("Bad Request")) {
+    try {
+      const parsed = JSON.parse(msg);
+      const errors = parsed.errors || parsed.errorMessages || [];
+      if (Array.isArray(errors) && errors.length > 0) {
+        return `Jira rejected the request: ${errors.join(", ")}`;
+      }
+      if (typeof errors === "object") {
+        return `Jira rejected the request: ${Object.values(errors).join(", ")}`;
+      }
+    } catch {}
+    return `Jira rejected the request. The field values might be invalid.`;
+  }
+  if (msg.includes("ECONNREFUSED") || msg.includes("ETIMEDOUT") || msg.includes("ENOTFOUND")) {
+    return `Can't reach Jira. Check your JIRA_HOST and network connection.`;
+  }
+
+  return `${action} failed: ${msg}`;
+}
+
 // =============================================================================
-// CREATE — Make a new Jira issue
-// =============================================================================
-// WHY the field mapping matters:
-// Jira's REST API expects specific field structures. "summary" is the title,
-// "description" uses Atlassian Document Format (ADF) not plain text,
-// "priority" needs { name: "High" } not just "High".
+// CREATE
 // =============================================================================
 
 export async function createIssue(params: {
@@ -52,9 +60,6 @@ export async function createIssue(params: {
       issuetype: { name: params.issueType || "Task" },
     };
 
-    // Jira Cloud uses ADF (Atlassian Document Format) for descriptions
-    // WHY ADF: Plain text strings are rejected by Jira Cloud API v3.
-    // This is the minimal valid ADF structure.
     if (params.description) {
       fields.description = {
         type: "doc",
@@ -62,12 +67,7 @@ export async function createIssue(params: {
         content: [
           {
             type: "paragraph",
-            content: [
-              {
-                type: "text",
-                text: params.description,
-              },
-            ],
+            content: [{ type: "text", text: params.description }],
           },
         ],
       };
@@ -81,14 +81,29 @@ export async function createIssue(params: {
       fields.assignee = { accountId: params.assigneeAccountId };
     }
 
-    const response = await jira.issues.createIssue({ fields });
+    const response = await fetch(`${config.jira.host}/rest/api/3/issue`, {
+      method: "POST",
+      headers: baseHeaders(),
+      body: JSON.stringify({ fields }),
+    });
+
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as any;
+      throw new Error(
+        errData.errorMessages?.join(", ") ||
+          JSON.stringify(errData.errors) ||
+          `HTTP ${response.status}`
+      );
+    }
+
+    const data = (await response.json()) as any;
 
     return {
       success: true,
       action: "CREATE_TASK",
-      ticket_key: response.key,
-      ticket_url: `${config.jira.host}/browse/${response.key}`,
-      message: `Created ${response.key}: ${params.summary}`,
+      ticket_key: data.key,
+      ticket_url: `${config.jira.host}/browse/${data.key}`,
+      message: `Created ${data.key}: ${params.summary}`,
     };
   } catch (err: any) {
     return {
@@ -96,32 +111,28 @@ export async function createIssue(params: {
       action: "CREATE_TASK",
       ticket_key: null,
       ticket_url: null,
-      message: `Failed to create issue: ${err.message || err}`,
+      message: formatJiraError(err, "Create issue"),
     };
   }
 }
 
 // =============================================================================
-// TRANSITION — Move an issue to a different status
-// =============================================================================
-// WHY this is a 2-step process:
-// Step 1: Fetch available transitions for the issue (GET /transitions)
-// Step 2: Execute the matching transition by ID (POST /transitions)
-//
-// You can't skip step 1 because:
-// - Transition IDs are workflow-specific (not universal)
-// - An issue in "To Do" might not have a direct path to "Done"
-// - Your Jira admin may have added validators/conditions on transitions
+// TRANSITION
 // =============================================================================
 
 export async function getAvailableTransitions(
   issueKey: string
 ): Promise<JiraTransition[]> {
   try {
-    const response = await jira.issues.getTransitions({
-      issueIdOrKey: issueKey,
-    });
-    return (response.transitions || []).map((t: any) => ({
+    const response = await fetch(
+      `${config.jira.host}/rest/api/3/issue/${issueKey}/transitions`,
+      { method: "GET", headers: baseHeaders() }
+    );
+
+    if (!response.ok) return [];
+
+    const data = (await response.json()) as any;
+    return (data.transitions || []).map((t: any) => ({
       id: t.id,
       name: t.name,
       to: { name: t.to?.name || "Unknown" },
@@ -137,12 +148,8 @@ export async function transitionIssue(params: {
   targetStatus: string;
 }): Promise<JiraActionResult> {
   try {
-    // Step 1: Get available transitions
     const transitions = await getAvailableTransitions(params.issueKey);
 
-    // Step 2: Find the transition that leads to the target status
-    // WHY case-insensitive + includes: Jira transition names vary.
-    // "Move to In Progress" vs "In Progress" vs "Start Progress"
     const match = transitions.find(
       (t) =>
         t.to.name.toLowerCase() === params.targetStatus.toLowerCase() ||
@@ -160,11 +167,21 @@ export async function transitionIssue(params: {
       };
     }
 
-    // Step 3: Execute the transition
-    await jira.issues.doTransition({
-      issueIdOrKey: params.issueKey,
-      transition: { id: match.id },
-    });
+    const response = await fetch(
+      `${config.jira.host}/rest/api/3/issue/${params.issueKey}/transitions`,
+      {
+        method: "POST",
+        headers: baseHeaders(),
+        body: JSON.stringify({ transition: { id: match.id } }),
+      }
+    );
+
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as any;
+      throw new Error(
+        errData.errorMessages?.join(", ") || `HTTP ${response.status}`
+      );
+    }
 
     return {
       success: true,
@@ -179,13 +196,13 @@ export async function transitionIssue(params: {
       action: "MOVE_STATUS",
       ticket_key: params.issueKey,
       ticket_url: null,
-      message: `Failed to transition ${params.issueKey}: ${err.message || err}`,
+      message: formatJiraError(err, "Transition issue"),
     };
   }
 }
 
 // =============================================================================
-// COMMENT — Add a comment to an existing issue
+// COMMENT
 // =============================================================================
 
 export async function addComment(params: {
@@ -193,19 +210,32 @@ export async function addComment(params: {
   body: string;
 }): Promise<JiraActionResult> {
   try {
-    await jira.issueComments.addComment({
-      issueIdOrKey: params.issueKey,
-      body: {
-        type: "doc",
-        version: 1,
-        content: [
-          {
-            type: "paragraph",
-            content: [{ type: "text", text: params.body }],
+    const response = await fetch(
+      `${config.jira.host}/rest/api/3/issue/${params.issueKey}/comment`,
+      {
+        method: "POST",
+        headers: baseHeaders(),
+        body: JSON.stringify({
+          body: {
+            type: "doc",
+            version: 1,
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: params.body }],
+              },
+            ],
           },
-        ],
-      } as any,
-    });
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as any;
+      throw new Error(
+        errData.errorMessages?.join(", ") || `HTTP ${response.status}`
+      );
+    }
 
     return {
       success: true,
@@ -220,13 +250,13 @@ export async function addComment(params: {
       action: "ADD_COMMENT",
       ticket_key: params.issueKey,
       ticket_url: null,
-      message: `Failed to comment on ${params.issueKey}: ${err.message || err}`,
+      message: formatJiraError(err, "Add comment"),
     };
   }
 }
 
 // =============================================================================
-// EDIT — Update fields on an existing issue
+// EDIT
 // =============================================================================
 
 export async function editIssue(params: {
@@ -257,10 +287,23 @@ export async function editIssue(params: {
       };
     }
 
-    await jira.issues.editIssue({
-      issueIdOrKey: params.issueKey,
-      fields,
-    });
+    const response = await fetch(
+      `${config.jira.host}/rest/api/3/issue/${params.issueKey}`,
+      {
+        method: "PUT",
+        headers: baseHeaders(),
+        body: JSON.stringify({ fields }),
+      }
+    );
+
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as any;
+      throw new Error(
+        errData.errorMessages?.join(", ") ||
+          JSON.stringify(errData.errors) ||
+          `HTTP ${response.status}`
+      );
+    }
 
     return {
       success: true,
@@ -275,38 +318,50 @@ export async function editIssue(params: {
       action: "EDIT_TASK",
       ticket_key: params.issueKey,
       ticket_url: null,
-      message: `Failed to update ${params.issueKey}: ${err.message || err}`,
+      message: formatJiraError(err, "Edit issue"),
     };
   }
 }
 
 // =============================================================================
-// SEARCH — Find issues by JQL (used for ticket resolution + queries)
-// =============================================================================
-// WHY JQL: Jira Query Language is the only way to search issues.
-// Common patterns:
-//   - By key: "key = PROJ-123"
-//   - By text: "summary ~ 'auth bug'"
-//   - Current sprint: "sprint in openSprints()"
-//   - Assigned to me: "assignee = currentUser()"
+// SEARCH
 // =============================================================================
 
 export async function searchIssues(jql: string, maxResults = 10) {
   try {
-    const response = await jira.issueSearch.searchForIssuesUsingJql({
-      jql,
-      maxResults,
-      fields: ["summary", "status", "priority", "assignee", "created"],
+    const fields = ["summary", "status", "priority", "assignee", "created"];
+    const fieldParams = fields.map((f) => `fields=${f}`).join("&");
+    const url = `${config.jira.host}/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=${maxResults}&${fieldParams}`;
+
+    console.log(`🔍 Jira API call: ${url.substring(0, 200)}`);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { Authorization: getAuthHeader(), Accept: "application/json" },
     });
-    return (response.issues || []).map((issue: any) => ({
+
+    console.log(`🔍 Jira response status: ${response.status}`);
+
+    if (!response.ok) {
+      const errData = (await response.json().catch(() => ({}))) as any;
+      const errMsg = errData.errorMessages?.join(", ") || `HTTP ${response.status}`;
+      console.error(`🔍 Jira error: ${errMsg}`);
+      throw new Error(errMsg);
+    }
+
+    const data = (await response.json()) as any;
+    console.log(`🔍 Raw response:`, JSON.stringify(data).substring(0, 500));
+    console.log(`🔍 Jira returned ${data.issues?.length || 0} issues`);
+
+    return (data.issues || []).map((issue: any) => ({
       key: issue.key,
-      summary: issue.fields.summary,
-      status: issue.fields.status?.name,
-      priority: issue.fields.priority?.name,
-      assignee: issue.fields.assignee?.displayName || "Unassigned",
+      summary: issue.fields?.summary,
+      status: issue.fields?.status?.name,
+      priority: issue.fields?.priority?.name,
+      assignee: issue.fields?.assignee?.displayName || "Unassigned",
     }));
   } catch (err: any) {
-    console.error("Jira search failed:", err.message);
+    console.error("Jira search failed:", formatJiraError(err, "Search"));
     return [];
   }
 }

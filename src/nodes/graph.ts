@@ -2,6 +2,7 @@ import { StateGraph, END, Annotation } from "@langchain/langgraph";
 import { GraphState } from "../types";
 import { classifyNode } from "./classify";
 import { resolveNode } from "./resolve";
+import { confirmNode } from "./confirm";
 import {
   createTaskNode,
   moveStatusNode,
@@ -50,17 +51,10 @@ const GraphAnnotation = Annotation.Root({
   }),
 });
 
-// =============================================================================
-// Router: after resolve, check if we have a jira_response already
-// (meaning resolve failed and wants to ask the user something)
-// or if we should proceed to the action node
-// =============================================================================
-
-function routeAfterResolve(
+function routeAfterConfirm(
   state: GraphState
 ): "create_task" | "move_status" | "add_comment" | "edit_task" | "query" | "ambiguous" | "respond" {
-  // If resolve already set a jira_response (couldn't find ticket, or
-  // multiple matches), skip the action node and go straight to respond
+  // If resolve or confirm already set jira_response, skip to respond
   if (state.jira_response) {
     return "respond";
   }
@@ -83,10 +77,12 @@ function routeAfterResolve(
   }
 }
 
+// The main graph: classify → resolve → confirm → action → respond
 export function buildGraph() {
   const graph = new StateGraph(GraphAnnotation)
     .addNode("classify", classifyNode)
     .addNode("resolve", resolveNode)
+    .addNode("confirm", confirmNode)
     .addNode("create_task", createTaskNode)
     .addNode("move_status", moveStatusNode)
     .addNode("add_comment", addCommentNode)
@@ -95,12 +91,11 @@ export function buildGraph() {
     .addNode("ambiguous", ambiguousNode)
     .addNode("respond", respondNode)
 
-    // START → classify → resolve → router → action → respond → END
     .addEdge("__start__", "classify")
     .addEdge("classify", "resolve")
+    .addEdge("resolve", "confirm")
 
-    // After resolve: either go to action or straight to respond
-    .addConditionalEdges("resolve", routeAfterResolve, {
+    .addConditionalEdges("confirm", routeAfterConfirm, {
       create_task: "create_task",
       move_status: "move_status",
       add_comment: "add_comment",
@@ -108,6 +103,50 @@ export function buildGraph() {
       query: "query",
       ambiguous: "ambiguous",
       respond: "respond",
+    })
+
+    .addEdge("create_task", "respond")
+    .addEdge("move_status", "respond")
+    .addEdge("add_comment", "respond")
+    .addEdge("edit_task", "respond")
+    .addEdge("query", "respond")
+    .addEdge("ambiguous", "respond")
+    .addEdge("respond", END);
+
+  return graph.compile();
+}
+
+// Separate graph for executing confirmed actions (skips classify/resolve/confirm)
+export function buildExecutionGraph() {
+  const graph = new StateGraph(GraphAnnotation)
+    .addNode("create_task", createTaskNode)
+    .addNode("move_status", moveStatusNode)
+    .addNode("add_comment", addCommentNode)
+    .addNode("edit_task", editTaskNode)
+    .addNode("query", queryNode)
+    .addNode("ambiguous", ambiguousNode)
+    .addNode("respond", respondNode)
+    .addNode("router", async (state: GraphState) => state)
+
+    .addEdge("__start__", "router")
+
+    .addConditionalEdges("router", (state: GraphState) => {
+      const intent = state.classification?.intent || "AMBIGUOUS";
+      switch (intent) {
+        case "CREATE_TASK": return "create_task";
+        case "MOVE_STATUS": return "move_status";
+        case "ADD_COMMENT": return "add_comment";
+        case "EDIT_TASK": return "edit_task";
+        case "QUERY": return "query";
+        default: return "ambiguous";
+      }
+    }, {
+      create_task: "create_task",
+      move_status: "move_status",
+      add_comment: "add_comment",
+      edit_task: "edit_task",
+      query: "query",
+      ambiguous: "ambiguous",
     })
 
     .addEdge("create_task", "respond")

@@ -1,5 +1,7 @@
 import dotenv from "dotenv";
 dotenv.config();
+import { UserMapping } from "../types";
+
 
 function requireEnv(key: string): string {
   const value = process.env[key];
@@ -29,6 +31,12 @@ export const config = {
     projectKey: process.env.JIRA_PROJECT_KEY || "PROJ",
   },
 
+  twilio: {
+    accountSid: process.env.TWILIO_ACCOUNT_SID || "",
+    authToken: process.env.TWILIO_AUTH_TOKEN || "",
+    whatsappNumber: process.env.TWILIO_WHATSAPP_NUMBER || "",
+  },
+
   redis: {
     url: process.env.REDIS_URL || "redis://localhost:6379",
   },
@@ -36,11 +44,9 @@ export const config = {
   port: parseInt(process.env.PORT || "3978", 10),
 } as const;
 
-import { UserMapping } from "../types";
-
 export const USER_MAPPINGS: UserMapping[] = [
   {
-    teams_id: "TEAMS_USER_ID_HERE",
+    teams_id: "whatsapp:+91XXXXXXXXXX", // your WhatsApp number with country code
     teams_name: "Akshay",
     jira_account_id: "JIRA_ACCOUNT_ID_HERE",
     jira_display_name: "Akshay",
@@ -58,3 +64,4 @@ export function resolveAssignee(rawName: string): UserMapping | null {
     ) || null
   );
 }
+

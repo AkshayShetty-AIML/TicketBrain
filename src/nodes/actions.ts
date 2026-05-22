@@ -127,7 +127,7 @@ export async function moveStatusNode(
     } else if (results.length > 1) {
       // Multiple matches — can't auto-resolve, ask user
       const options = results
-        .map((r) => `${r.key}: ${r.summary}`)
+        .map((r: { key: string; summary: string }) => `${r.key}: ${r.summary}`)
         .join("\n");
       return {
         jira_response: {
@@ -153,7 +153,7 @@ export async function moveStatusNode(
 
   const targetStatus = c.target_status || "In Progress";
   const result = await transitionIssue({
-    issueKey: ticketKey,
+    issueKey: ticketKey!,
     targetStatus,
   });
 
